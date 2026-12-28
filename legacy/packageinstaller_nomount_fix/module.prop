@@ -1,0 +1,6 @@
+id=packageinstaller_nomount_fix
+name=InstallerX NoMount Fix
+version=v1.0
+versionCode=1
+author=Nerder
+description=给樱版 InstallerX Revived 模块搭桥：NoMount 下 whiteout 原厂 apk 并换名注入

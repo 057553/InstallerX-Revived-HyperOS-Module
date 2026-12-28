@@ -1,0 +1,279 @@
+name: Build module
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'   # 每周一 03:17 UTC 检查一次上游新 release；有更新才构建发布
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Upstream tag to build (blank = newest upstream release, stable or preview)'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild even if this upstream release was already built'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: read
+  actions: write   # 清理旧的工作流运行记录
+
+concurrency:
+  group: build-module
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: wxxsfxyzm/InstallerX-Revived
+  APP_ID: com.miui.packageinstaller
+  # Added to upstream's versionCode (git commit count). Vendor installers carry their own
+  # versionCode (ColorOS 17: 17000001); when two system partitions ship the same package,
+  # PackageManager keeps the higher one, so ours has to outrank them.
+  VERSION_CODE_OFFSET: 1000000000
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout module repo
+        uses: actions/checkout@v7
+
+      - name: Resolve upstream release
+        id: up
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_REF: ${{ inputs.ref }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_REF:-}" ]; then
+            TAG="$INPUT_REF"
+          else
+            # Newest non-draft release by creation time, pre-releases included.
+            TAG=$(gh api "repos/$UPSTREAM/releases?per_page=20" \
+              --jq '[.[] | select(.draft | not)] | sort_by(.created_at) | last | .tag_name')
+          fi
+          [ -n "$TAG" ] && [ "$TAG" != "null" ] || { echo "No upstream release found"; exit 1; }
+
+          # Stable tags are plain numbers (26.09, 26.05.01); previews end with a commit hash.
+          if echo "$TAG" | grep -qE '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then FLAVOR=Stable; else FLAVOR=Preview; fi
+
+          SKIP=false
+          if [ "${FORCE:-false}" != "true" ] && gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already built"
+            SKIP=true
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "flavor=$FLAVOR" >> "$GITHUB_OUTPUT"
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+          echo "Upstream $TAG ($FLAVOR), skip=$SKIP"
+
+      - name: Checkout upstream
+        if: steps.up.outputs.skip != 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.up.outputs.tag }}
+          path: upstream
+          fetch-depth: 0
+
+      - name: Disable LauncherAlias by default (icon only enabled for user 0 via boot-completed.sh)
+        if: steps.up.outputs.skip != 'true'
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          perl -0pi -e 's/(<activity-alias\s+android:name="com\.rosan\.installer\.ui\.activity\.LauncherAlias".*?android:enabled=")true(")/${1}false${2}/s' app/src/main/AndroidManifest.xml
+          grep -q 'LauncherAlias' app/src/main/AndroidManifest.xml || { echo "LauncherAlias missing"; exit 1; }
+          grep -A4 'LauncherAlias' app/src/main/AndroidManifest.xml | grep -q 'android:enabled="false"' || { echo "LauncherAlias not disabled"; exit 1; }
+
+      - name: Check version is newer
+        id: ver
+        if: steps.up.outputs.skip != 'true'
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          # Upstream versionCode is the git commit count, so it only grows along main.
+          CODE=$(( VERSION_CODE_OFFSET + $(git -C upstream rev-list --count HEAD) ))
+          LAST=$(jq -r '.versionCode // 0' update.json 2>/dev/null || echo 0)
+          BUILD=true
+          if [ "${FORCE:-false}" != "true" ] && [ "$CODE" -le "$LAST" ]; then
+            echo "Upstream versionCode $CODE is not newer than published $LAST"
+            BUILD=false
+          fi
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 25
+        if: steps.ver.outputs.build == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'zulu'
+          java-version: '25'
+
+      - name: Setup Gradle
+        if: steps.ver.outputs.build == 'true'
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          build-scan-publish: false
+
+      - name: Set up signing key
+        if: steps.ver.outputs.build == 'true'
+        working-directory: upstream
+        env:
+          SIGNING_KEY_STORE_BASE64: ${{ secrets.SIGNING_KEY_STORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # Refuse to fall back to a throwaway debug key: the signature must stay stable across updates.
+          for v in SIGNING_KEY_STORE_BASE64 SIGNING_STORE_PASSWORD SIGNING_KEY_ALIAS SIGNING_KEY_PASSWORD; do
+            [ -n "${!v:-}" ] || { echo "Missing secret $v"; exit 1; }
+          done
+          mkdir -p keystore
+          echo "$SIGNING_KEY_STORE_BASE64" | base64 --decode > keystore/module.jks
+          {
+            echo "storeFile=keystore/module.jks"
+            echo "keyAlias=$SIGNING_KEY_ALIAS"
+            echo "keyPassword=$SIGNING_KEY_PASSWORD"
+            echo "storePassword=$SIGNING_STORE_PASSWORD"
+          } > keystore.properties
+
+      - name: Restore miuix dependencies
+        if: steps.ver.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # miuix 快照会随上游每次发布被覆盖（GitHub Packages 只保留最新一个 SNAPSHOT），
+          # 旧 tag 对应版本会 404；因此把构建所需的 miuix 制品预先打包成 deps-miuix-<version> release 资源，
+          # 构建前解压到 ~/.m2/repository，由上游 settings.gradle.kts 的 mavenLocal() 命中。
+          V=$(sed -nE 's/^miuix[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' upstream/gradle/libs.versions.toml | head -n 1)
+          TAG="deps-miuix-${V%-SNAPSHOT}"
+          echo "miuix version: $V"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.zip' -O /tmp/miuix-deps.zip --clobber
+            mkdir -p "$HOME/.m2/repository"
+            unzip -q -o /tmp/miuix-deps.zip -d "$HOME/.m2/repository"
+            echo "Restored miuix $V into ~/.m2/repository from release $TAG"
+          else
+            echo "No vendored deps for $V (release $TAG missing); falling back to GitHub Packages"
+          fi
+
+      - name: Build APK
+        if: steps.ver.outputs.build == 'true'
+        working-directory: upstream
+        env:
+          # 未预打包的新 miuix 版本会走 GitHub Packages；跨仓库读取需要 classic PAT（read:packages）。
+          GITHUB_ACTOR: ${{ github.repository_owner }}
+          GITHUB_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "packages auth: user=$GITHUB_ACTOR token_len=${#GITHUB_TOKEN}"
+          F=app/build.gradle.kts
+          grep -q 'versionCode = project.getGitCommitCount()' "$F" || { echo "versionCode line not found in $F"; exit 1; }
+          sed -i "s/versionCode = project.getGitCommitCount()/versionCode = ${VERSION_CODE_OFFSET} + project.getGitCommitCount()/" "$F"
+          chmod +x ./gradlew
+          ./gradlew "assemble${{ steps.up.outputs.flavor }}Release" -PAPP_ID="$APP_ID"
+
+      - name: Verify APK
+        id: apk
+        if: steps.ver.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          APK=$(find upstream/app/build/outputs/apk -path '*/release/*.apk' | head -n 1)
+          [ -n "$APK" ] || { ls -R upstream/app/build/outputs/apk; exit 1; }
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          BADGING=$("$BT/aapt2" dump badging "$APK" | head -n 1)
+          echo "$BADGING"
+          echo "$BADGING" | grep -q "name='$APP_ID'" || { echo "Wrong package name"; exit 1; }
+          echo "$BADGING" | grep -q "versionCode='${{ steps.ver.outputs.code }}'" || { echo "Unexpected versionCode"; exit 1; }
+          "$BT/apksigner" verify --print-certs "$APK" | tee certs.txt
+          grep -q 'Android Debug' certs.txt && { echo "APK is debug-signed"; exit 1; }
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+
+      - name: Pack module
+        id: pack
+        if: steps.ver.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.up.outputs.tag }}
+          CODE: ${{ steps.ver.outputs.code }}
+          FLAVOR: ${{ steps.up.outputs.flavor }}
+        run: |
+          set -euo pipefail
+          OUT=build/module
+          rm -rf build && mkdir -p build
+          cp -a module "$OUT"
+          DIR="$OUT/product/priv-app/MIUIPackageInstaller"
+          mkdir -p "$DIR"
+          cp "${{ steps.apk.outputs.path }}" "$DIR/MIUIPackageInstaller.apk"
+          cat > "$OUT/module.prop" <<EOF
+          id=InstallX_HyperOS
+          name=InstallX Revived For HyperOS
+          version=$TAG
+          versionCode=$CODE
+          author=Nerder
+          description=替换HyperOS系统安装器，修复NoMount挂载。\n安装器作者@wxxsfxyzm，模块基于ByteJuno二改，参考@桜_y、@Deepline
+          updateJson=https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/update.json
+          EOF
+          sed -i 's/^ *//' "$OUT/module.prop"
+          ZIP="InstallerX-Revived-HyperOS-$TAG.zip"
+          (cd "$OUT" && zip -r9 "../$ZIP" .)
+          unzip -l "build/$ZIP"
+          echo "zip=build/$ZIP" >> "$GITHUB_OUTPUT"
+          echo "name=$ZIP" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        if: steps.ver.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.up.outputs.tag }}
+          CODE: ${{ steps.ver.outputs.code }}
+          FLAVOR: ${{ steps.up.outputs.flavor }}
+        run: |
+          set -euo pipefail
+          PRE=""; [ "$FLAVOR" = "Preview" ] && PRE="--prerelease"
+          # Carry upstream's own release notes (shown on our Release page and in the root manager).
+          UPNOTES=$(gh api "repos/$UPSTREAM/releases/tags/$TAG" --jq '.body // ""' 2>/dev/null || true)
+          [ -n "$UPNOTES" ] || UPNOTES="(Upstream release has no notes.)"
+          # Make upstream's relative links and #PR refs resolve against the upstream repo.
+          UPNOTES=$(printf '%s\n' "$UPNOTES" | sed -E "s@\(#([0-9]+)\)@([#\1](https://github.com/$UPSTREAM/pull/\1))@g")
+          {
+            echo "## $TAG"
+            echo
+            echo "$FLAVOR build of upstream [$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG), APK versionCode $CODE."
+            echo
+            echo "---"
+            echo
+            printf '%s\n' "$UPNOTES"
+          } > changelog.md
+          gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target main $PRE \
+            --title "InstallerX Revived $TAG" --notes-file changelog.md \
+            "${{ steps.pack.outputs.zip }}"
+
+          jq -n --arg v "$TAG" --argjson c "$CODE" \
+            --arg z "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/${{ steps.pack.outputs.name }}" \
+            --arg l "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/changelog.md" \
+            '{version: $v, versionCode: $c, zipUrl: $z, changelog: $l}' > update.json
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add update.json changelog.md
+          git diff --cached --quiet || { git commit -m "Update to $TAG ($CODE)" && git pull --rebase && git push; }
+
+      - name: Prune old workflow runs (keep latest 2)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs=$(gh run list --workflow=build.yml --repo "$GITHUB_REPOSITORY" --limit=100 --json databaseId --jq '.[].databaseId')
+          count=0
+          for run_id in $runs; do
+            count=$((count + 1))
+            if [ "$count" -gt 2 ]; then
+              echo "Deleting old run: $run_id"
+              gh run delete "$run_id" --repo "$GITHUB_REPOSITORY" || true
+            fi
+          done

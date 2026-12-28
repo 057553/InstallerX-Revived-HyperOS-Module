@@ -1,0 +1,16 @@
+# 本地构建产物与缓存
+/dist/
+/build.log
+/upstream-src/
+/installerx-miui-project.zip
+
+# 签名材料（绝不入库）
+/module.jks
+/.signing_pass
+
+# 本地文档与工作记录（不随仓库发布）
+/docs/
+/.workbuddy-ai/
+
+# macOS
+.DS_Store
