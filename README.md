@@ -2,8 +2,6 @@
 
 将 InstallerX Revived 通过模块形式替换为小米 HyperOS 系统安装器，避免 123 云盘等应用调用官方默认安装器。模块核心逻辑为替换 `com.miui.packageinstaller`，并修复 NoMount 下同名替换的 readdir 双条目问题。
 
-项目基于 [ByteJuno/InstallerX-Revived-AOSP-Module](https://github.com/ByteJuno/InstallerX-Revived-AOSP-Module) 二改。模块 id `InstallX_HyperOS`，作者 Nerder。
-
 ## 安装
 
 1. 卸载其他安装器模块后，刷入模块 zip 并重启。
